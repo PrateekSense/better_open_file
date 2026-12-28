@@ -7,7 +7,6 @@ static NSString *const CHANNEL_NAME = @"open_file";
 
 @implementation OpenFilePlugin{
     FlutterResult _result;
-    UIViewController *_viewController;
     UIDocumentInteractionController *_documentController;
     UIDocumentInteractionController *_interactionController;
 }
@@ -16,18 +15,63 @@ static NSString *const CHANNEL_NAME = @"open_file";
     FlutterMethodChannel* channel = [FlutterMethodChannel
                                      methodChannelWithName:CHANNEL_NAME
                                      binaryMessenger:[registrar messenger]];
-    UIViewController *viewController =
-    [UIApplication sharedApplication].delegate.window.rootViewController;
-    OpenFilePlugin* instance = [[OpenFilePlugin alloc] initWithViewController:viewController];
+    // Sense fix: do not capture a view controller here. Under the UIScene
+    // lifecycle plugins are registered before any window exists, and
+    // AppDelegate.window is nil, so a captured controller would be nil and
+    // every preview would silently fail. Resolve it when a file is opened.
+    OpenFilePlugin* instance = [[OpenFilePlugin alloc] init];
     [registrar addMethodCallDelegate:instance channel:channel];
 }
 
-- (instancetype)initWithViewController:(UIViewController *)viewController {
-    self = [super init];
-    if (self) {
-        _viewController = viewController;
+// Returns the top-most view controller of the key window of the foreground
+// scene, falling back to the legacy AppDelegate window for non-scene apps.
+- (UIViewController *)presentingViewController {
+    UIWindow *window = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (scene.activationState != UISceneActivationStateForegroundActive ||
+                ![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
+            }
+            for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
+                if (candidate.isKeyWindow) {
+                    window = candidate;
+                    break;
+                }
+            }
+            if (window == nil) {
+                window = ((UIWindowScene *)scene).windows.firstObject;
+            }
+            if (window != nil) {
+                break;
+            }
+        }
     }
-    return self;
+    if (window == nil) {
+        id<UIApplicationDelegate> delegate = [UIApplication sharedApplication].delegate;
+        if ([delegate respondsToSelector:@selector(window)]) {
+            window = delegate.window;
+        }
+    }
+
+    UIViewController *controller = window.rootViewController;
+    while (controller.presentedViewController != nil &&
+           !controller.presentedViewController.isBeingDismissed) {
+        controller = controller.presentedViewController;
+    }
+    return controller;
+}
+
+- (void)sendResultWithMessage:(NSString *)message type:(NSNumber *)type {
+    if (_result == nil) {
+        return;
+    }
+    NSDictionary * dict = @{@"message":message, @"type":type};
+    NSData * jsonData = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
+    NSString * json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    FlutterResult pending = _result;
+    _result = nil;
+    pending(json);
 }
 
 - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result {
@@ -35,10 +79,7 @@ static NSString *const CHANNEL_NAME = @"open_file";
         _result = result;
         NSString *msg = call.arguments[@"file_path"];
         if(msg==nil){
-            NSDictionary * dict = @{@"message":@"the file path cannot be null", @"type":@-4};
-            NSData * jsonData = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
-            NSString * json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-            result(json);
+            [self sendResultWithMessage:@"the file path cannot be null" type:@-4];
             return;
         }
         NSFileManager *fileManager=[NSFileManager defaultManager];
@@ -115,22 +156,25 @@ static NSString *const CHANNEL_NAME = @"open_file";
 //                 }
 //             }
             @try {
+                UIViewController *presenter = [self presentingViewController];
+                if (presenter == nil) {
+                    [self sendResultWithMessage:@"No view controller to present the file from" type:@-4];
+                    return;
+                }
                 BOOL previewSucceeded = [_documentController presentPreviewAnimated:YES];
                 if(!previewSucceeded){
-                    [_documentController presentOpenInMenuFromRect:CGRectMake(500,20,100,100) inView:_viewController.view animated:YES];
+                    UIView *view = presenter.view;
+                    CGRect anchor = CGRectMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds), 1, 1);
+                    BOOL menuShown = [_documentController presentOpenInMenuFromRect:anchor inView:view animated:YES];
+                    if (!menuShown) {
+                        [self sendResultWithMessage:@"No app available to open this file" type:@-1];
+                    }
                 }
             }@catch (NSException *exception) {
-                NSDictionary * dict = @{@"message":@"File opened incorrectly。", @"type":@-4};
-                NSData * jsonData = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
-                NSString * json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-                result(json);
+                [self sendResultWithMessage:@"File opened incorrectly。" type:@-4];
             }
         }else{
-            NSDictionary * dict = @{@"message":@"the file does not exist", @"type":@-2};
-            NSData * jsonData = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
-            NSString * json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-
-            result(json);
+            [self sendResultWithMessage:@"the file does not exist" type:@-2];
         }
     } else {
         result(FlutterMethodNotImplemented);
@@ -138,23 +182,15 @@ static NSString *const CHANNEL_NAME = @"open_file";
 }
 
 - (void)documentInteractionControllerDidEndPreview:(UIDocumentInteractionController *)controller {
-    NSDictionary * dict = @{@"message":@"done", @"type":@0};
-    NSData * jsonData = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
-    NSString * json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-
-    _result(json);
+    [self sendResultWithMessage:@"done" type:@0];
 }
 
 - (void)documentInteractionControllerDidDismissOpenInMenu:(UIDocumentInteractionController *)controller {
-      NSDictionary * dict = @{@"message":@"done", @"type":@0};
-      NSData * jsonData = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
-      NSString * json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-
-      _result(json);
+    [self sendResultWithMessage:@"done" type:@0];
 }
 
 - (UIViewController *)documentInteractionControllerViewControllerForPreview:(UIDocumentInteractionController *)controller {
-    return  _viewController;
+    return [self presentingViewController];
 }
 
 - (BOOL) isBlankString:(NSString *)string {
